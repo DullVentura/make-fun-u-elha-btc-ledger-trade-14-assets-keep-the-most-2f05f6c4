@@ -180,7 +180,12 @@ function decide(line: string): string {
   }
   if (guardCool > 0) return HOLD;
 
-  const gap = (s.fast - s.slow) / s.slow;
+  // Gap between the EMAs, as a fraction of the slow one. A zero slow EMA
+  // (only possible if every close so far was 0, which the protocol's
+  // U64-decimal validation allows) would make the gap NaN; pin it to 0 so
+  // the hold below is a deliberate decision, not an accident of NaN
+  // comparisons. Behaviour on real candles is unchanged.
+  const gap = s.slow === 0 ? 0 : (s.fast - s.slow) / s.slow;
   const warm = s.n > SLOW;
   if (!held && warm && gap >= GAP_BUY) {
     // Spend is capped by the BTC actually available: balance less the spend
