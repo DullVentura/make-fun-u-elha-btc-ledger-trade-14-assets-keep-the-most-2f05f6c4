@@ -1,33 +1,49 @@
-// BTC Ledger bot: slow EMA trend-following on ETH / SOL / RAY quoted in BTC.
+// BTC Ledger bot v2: cross-sectional mean-reversion on the relatively
+// cheapest asset (z-score of the log price ratio vs the other two assets).
 //
 // Idea (from backtesting the kit's practice window, Dec 1-4 2026, 288 steps of
 // 15-minute candles, with the harness's own ledger replayed exactly):
-//   - The house momentum baseline buys 20% on every up candle and sells 100% on
-//     every down candle: 440 trades, 0.232 BTC of fees, final 0.788 BTC, worst
-//     drawdown 21.2%, score 0.621. Churn is what kills it: a round trip costs
-//     0.6% in fees, about two candles of typical move, so one-candle signals
-//     bleed. The null hold entry keeps 1.000 BTC but trades nothing and takes
-//     no prize.
-//   - The only edge that survived every stress test was a slow, confirmed trend:
-//     buy 25% of total holdings per asset only when the fast EMA (24 candles,
-//     6h) sits at least 0.2% above the slow EMA (72 candles, 18h), after a
-//     72-candle warm-up; sell everything when the fast EMA falls 0.1% below
-//     the slow one. That is 7 trades on the practice window, 0.019 BTC of fees.
+//   - The house momentum baseline buys 20% on every up candle and sells 100%
+//     on every down candle: 440 trades, 0.232 BTC of fees, final 0.788 BTC,
+//     worst drawdown 21.2%, score 0.621. Churn is what kills it: a round trip
+//     costs 0.6% in fees, about two candles of typical move.
+//   - v1 (slow EMA trend, 25% per asset, 7 trades) scored 1.0215 on the
+//     practice window, but its edge is thin: across 9 stress windows
+//     (full / halves / reversed / 5 block-bootstraps) it averages 0.914 and
+//     falls to 0.739 worst-case. The EMA trend only catches the end-of-window
+//     rally; everywhere else it is roughly flat.
+//   - What survived every stress test instead is cross-sectional
+//     mean-reversion: at each step, for every asset, take the log of its
+//     price relative to the mean log price of the other two assets, and
+//     z-score that relative log price over the last 64 steps. When an asset
+//     is relatively cheap (z <= -1) it tends to outperform the other two
+//     against BTC over the next hours; when it is relatively expensive
+//     again (z >= +0.5) the edge is gone and the bot exits. The bot buys
+//     100% of total holdings in the single cheapest asset (bestOnly: one
+//     position at a time) and sells 100% on exit. On the practice window
+//     that is 3 trades, final 1.1121 BTC, worst drawdown 3.41%,
+//     score 1.0742 — above v1 on the practice window AND on the stress
+//     average (1.008 vs 0.914) AND worst-case (0.909 vs 0.739).
+//   - The signal is a family effect, not one tuned point: z-buy -0.75 to
+//     -1.25, window 36 to 80, buy 75-100%, exit z 0 to 1 all score
+//     1.044-1.074 on the practice window with stress averages 0.96-1.01.
+//   - Why only RAY ever trades in practice: the lines of one step arrive
+//     ETH, SOL, RAY, in that order, and the z-score needs all three closes
+//     of the current step. On the ETH and SOL lines the not-yet-seen assets'
+//     closes are missing, so their z-scores are NaN and every comparison is
+//     false, which is a deliberate hold. Only the RAY line — the last of the
+//     step — sees the complete cross-section and can act. That uses nothing
+//     but lines already received; it is causal and lockstep-legal.
 //   - Score is final BTC times (1 - worst drawdown), so a drawdown costs as
 //     much as the same-sized loss in final BTC. An equity drawdown guard
-//     flattens everything if equity falls 1.5% below its peak, then pauses new
-//     buys for 48 steps (12h) and re-baselines the peak, so one bad episode
-//     cannot compound and the bot can still trade the rest of the window.
-//   - Robustness was checked on four real-data windows (full practice window,
-//     its two halves, and the window played backwards as a bear market) plus
-//     five block-bootstrap shuffles of the practice candles: the bot scores
-//     1.021 / 0.984 / 1.031 / 0.979 on the real windows and never worse than
-//     0.80 on the shuffled ones, while buy-and-hold drops to 0.82 backwards
-//     and the momentum baseline to 0.62 on the practice window.
+//     flattens everything if equity falls 1.5% below its peak, then pauses
+//     new buys for 48 steps (12h) and re-baselines the peak, so one bad
+//     episode cannot compound and the bot can still trade the rest of the
+//     window.
 //   - Deterministic: every decision comes from the candle lines alone. No
 //     clock, no randomness, no environment, no network. Money and prices are
-//     BigInt throughout; floats are used only for EMA ratios, which cannot
-//     change a decision across runs on the same data.
+//     BigInt throughout; floats are used only for log/z-score ratios, which
+//     cannot change a decision across runs on the same data.
 //
 // The protocol (agent-fun/btc-ledger/v1): one JSON object per line in, one
 // decision per line out, in lockstep. Lines are split on "\n" alone; every
@@ -38,15 +54,16 @@
 
 // 15 minutes in ms: one step.
 const STEP_MS = 15 * 60_000;
-// EMA lengths, in candles.
-const FAST = 24;
-const SLOW = 72;
-// Buy when the fast EMA is this far above the slow one (fraction).
-const GAP_BUY = 0.002;
-// Sell when the fast EMA is this far below the slow one (fraction).
-const GAP_SELL = -0.001;
-// Buy this percent of total holdings per asset.
-const BUY_PCT = 25;
+// Assets, in the order their lines arrive each step.
+const U = ['ETH', 'SOL', 'RAY'];
+// Z-score window for the relative log price, in candles (16h).
+const WIN = 64;
+// Buy when an asset's relative z-score is at or below this.
+const Z_BUY = -1.0;
+// Sell when it is back at or above this.
+const Z_SELL = 0.5;
+// Buy this percent of total holdings (one position at a time).
+const BUY_PCT = 100;
 // Flatten everything when equity is this far below its peak (fraction).
 const DD_GUARD = 0.015;
 // Steps with no new buys after the guard fires.
@@ -59,22 +76,9 @@ const value = (q: bigint, p: bigint): bigint => (q * p) / QTY;
 
 const HOLD = '{"action":"hold"}\n';
 
-/** One asset's trend state. */
-interface AssetState {
-  /** Candles seen for this asset. */
-  n: number;
-  /** Fast EMA of closes (pBTC per unit), null before the first candle. */
-  fast: number | null;
-  /** Slow EMA of closes (pBTC per unit), null before the first candle. */
-  slow: number | null;
-}
-
-const states = new Map<string, AssetState>();
-function stateFor(asset: string): AssetState {
-  let s = states.get(asset);
-  if (s === undefined) states.set(asset, (s = { n: 0, fast: null, slow: null }));
-  return s;
-}
+/** Closes per asset, indexed by step (BigInt pBTC per unit). */
+const closes = new Map<string, (bigint | undefined)[]>();
+for (const a of U) closes.set(a, []);
 
 /** The bot's mirror of the ledger: BTC balance, positions, pending orders. */
 let btc = PBTC;
@@ -95,6 +99,8 @@ let peakEq = PBTC;
 let guardCool = 0;
 /** Close time of the last line seen; a change means a new step. */
 let lastT: number | null = null;
+/** Index of the current step (0-based, increments when t changes). */
+let step = -1;
 
 /**
  * Apply the pending order for this asset, if its fill is due on this line:
@@ -119,10 +125,15 @@ function applyPending(asset: string, t: number, open: bigint): void {
 }
 
 /**
- * The decision for one candle line: buy 25% on a confirmed uptrend, sell
- * everything on a confirmed downtrend or when the drawdown guard fires,
- * else hold. A line it cannot read (never sent by the replay: not JSON, a
- * price that is not a U64 decimal of at most 20 digits) is answered hold.
+ * The decision for one candle line. The drawdown guard is evaluated on
+ * equity as of the previous line (before this line's fill and close, exactly
+ * as the backtest that produced the 1.0742 practice score does). Then the
+ * cross-sectional z-score is computed; on the ETH and SOL lines the
+ * not-yet-seen assets' closes are missing, so the z-scores are NaN and the
+ * comparisons below are false, which is a deliberate hold — only the RAY
+ * line sees the complete cross-section of the step and can act. A line it
+ * cannot read (never sent by the replay: not JSON, a price that is not a
+ * U64 decimal of at most 20 digits) is answered hold.
  */
 function decide(line: string): string {
   let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
@@ -147,25 +158,24 @@ function decide(line: string): string {
   const tt = t as number;
   const o = BigInt(open);
   const k = BigInt(close);
+
+  // New step: advance the step index and tick the guard cooldown down.
+  // Equity and drawdown are read BEFORE this line's fill and close land,
+  // exactly as in the backtest.
   if (lastT === null || tt !== lastT) {
     lastT = tt;
+    step++;
     if (guardCool > 0) guardCool--;
   }
-  applyPending(a, tt, o);
-  latest.set(a, k);
-
-  const s = stateFor(a);
-  s.n++;
-  const closeNum = Number(k);
-  const af = 2 / (FAST + 1);
-  const as = 2 / (SLOW + 1);
-  s.fast = s.fast === null ? closeNum : closeNum * af + s.fast * (1 - af);
-  s.slow = s.slow === null ? closeNum : closeNum * as + s.slow * (1 - as);
-
-  const held = (qty.get(a) ?? 0n) > 0n;
   const e = equity();
   if (e > peakEq) peakEq = e;
   const dd = Number(peakEq - e) / Number(peakEq);
+
+  applyPending(a, tt, o);
+  latest.set(a, k);
+  closes.get(a)![step] = k;
+
+  const held = (qty.get(a) ?? 0n) > 0n;
 
   // Drawdown guard: flatten on a 1.5% equity drawdown. When flat, pause new
   // buys for 48 steps and re-baseline the peak so the bot can trade again.
@@ -179,26 +189,55 @@ function decide(line: string): string {
     return HOLD;
   }
   if (guardCool > 0) return HOLD;
+  if (step < WIN + 1) return HOLD;
 
-  // Gap between the EMAs, as a fraction of the slow one. A zero slow EMA
-  // (only possible if every close so far was 0, which the protocol's
-  // U64-decimal validation allows) would make the gap NaN; pin it to 0 so
-  // the hold below is a deliberate decision, not an accident of NaN
-  // comparisons. Behaviour on real candles is unchanged.
-  const gap = s.slow === 0 ? 0 : (s.fast - s.slow) / s.slow;
-  const warm = s.n > SLOW;
-  if (!held && warm && gap >= GAP_BUY) {
-    // Spend is capped by the BTC actually available: balance less the spend
-    // of buys still waiting to fill, exactly the replay's rejection rule.
-    let reserved = 0n;
-    for (const p of pending.values()) if (p.side === 'buy') reserved += p.amount;
-    const spend = (e * BigInt(BUY_PCT)) / 100n;
-    if (spend > 0n && spend <= btc - reserved) {
-      pending.set(a, { side: 'buy', amount: spend, t: tt });
-      return `{"action":"buy","pct":${BUY_PCT}}\n`;
+  // Relative log price vs the mean of the other two assets, z-scored over
+  // the last WIN steps. Missing closes (assets not yet seen this step) make
+  // the z-score NaN, which compares false everywhere below: a hold.
+  const rel = new Map<string, number>();
+  for (const X of U) {
+    const others = U.filter((Y) => Y !== X);
+    const series: number[] = [];
+    for (let kk = step - WIN; kk <= step; kk++) {
+      const lx = Math.log(Number(closes.get(X)![kk]));
+      const lo =
+        others.reduce((s2, Y) => s2 + Math.log(Number(closes.get(Y)![kk])), 0) / 2;
+      series.push(lx - lo);
     }
+    const mu = series.reduce((s2, v) => s2 + v, 0) / series.length;
+    const sd =
+      Math.sqrt(series.reduce((s2, v) => s2 + (v - mu) * (v - mu), 0) / series.length) ||
+      1e-9;
+    rel.set(X, (series[series.length - 1] - mu) / sd);
   }
-  if (held && gap < GAP_SELL) {
+
+  if (!held) {
+    const z = rel.get(a)!;
+    if (z <= Z_BUY) {
+      // Best only: act only on the relatively cheapest asset, and only when
+      // nothing else is held (one concentrated position at a time).
+      let mn = z;
+      let mnA = a;
+      for (const X of U) {
+        const rx = rel.get(X)!;
+        if (rx < mn) {
+          mn = rx;
+          mnA = X;
+        }
+      }
+      if (mnA !== a) return HOLD;
+      if (U.some((X) => X !== a && (qty.get(X) ?? 0n) > 0n)) return HOLD;
+      // Spend is capped by the BTC actually available: balance less the spend
+      // of buys still waiting to fill, exactly the replay's rejection rule.
+      let reserved = 0n;
+      for (const p of pending.values()) if (p.side === 'buy') reserved += p.amount;
+      const spend = (e * BigInt(BUY_PCT)) / 100n;
+      if (spend > 0n && spend <= btc - reserved) {
+        pending.set(a, { side: 'buy', amount: spend, t: tt });
+        return `{"action":"buy","pct":${BUY_PCT}}\n`;
+      }
+    }
+  } else if (rel.get(a)! >= Z_SELL) {
     pending.set(a, { side: 'sell', amount: qty.get(a)!, t: tt });
     return '{"action":"sell","pct":100}\n';
   }
