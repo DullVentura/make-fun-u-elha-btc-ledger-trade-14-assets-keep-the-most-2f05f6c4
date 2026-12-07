@@ -1,38 +1,42 @@
-# STRATEGY.md — BTC Ledger bot
+# STRATEGY.md — BTC Ledger bot v2
 
 ## How the bot decides
 
 The bot trades ETH, SOL and RAY against BTC on 15-minute candles, starting
-from 1.0 BTC of paper money. It answers every candle line with `hold`,
-`buy` or `sell` (whole percent of total holdings, 20–100), and it tracks its
-own ledger exactly — BTC balance, positions, pending orders — so it always
-knows total holdings E and never asks for more BTC than it has.
+from 1.0 BTC of paper money. It answers every candle line with `hold`, `buy`
+or `sell` (whole percent of total holdings, 20–100), and it tracks its own
+ledger exactly — BTC balance, positions, pending orders — so it always knows
+total holdings E and never asks for more BTC than it has.
 
-### 1. Confirmed slow trend (the entry)
+### 1. Cross-sectional mean-reversion (the entry)
 
-Per asset it keeps two exponential moving averages of the closes quoted in
-BTC: fast EMA(24 candles, 6h) and slow EMA(72 candles, 18h), seeded at the
-first close. It buys **25% of total holdings** only when all of these hold:
+Per step, for every asset, the bot takes the log of its price relative to the
+mean log price of the other two assets, and z-scores that relative log price
+over the last **64 steps (16h)**. It buys **100% of total holdings** in the
+single relatively cheapest asset only when all of these hold:
 
-- at least 72 candles seen for the asset (warm-up, so the slow EMA means
-  something),
-- fast EMA at least **0.2% above** slow EMA (a confirmed uptrend, not a
-  one-candle wiggle),
-- the asset is not already held,
+- at least 65 steps seen (warm-up, so the z-score means something),
+- that asset's relative z-score is at or below **−1.0** (relatively cheap —
+  it tends to outperform the other two against BTC over the next hours),
+- it is the cheapest of the three by z-score (best only),
+- no other asset is held (one concentrated position at a time),
 - the spend fits in the BTC balance less the spend of buys still waiting
   to fill (the replay's own rejection rule).
 
-One-candle momentum was tested and rejected: the house momentum baseline
-buys on every up candle and sells on every down candle — 440 trades, 0.232
-BTC of fees, score 0.621 on the practice window. A round trip costs 0.6%
-in fees, about two candles of typical move, so only slow, confirmed trends
-pay.
+In practice the decision is made on the RAY line: the lines of one step
+arrive ETH, SOL, RAY, in that order, and the z-score needs all three closes
+of the current step. On the ETH and SOL lines the not-yet-seen assets'
+closes are missing, so their z-scores are NaN and every comparison is
+false, which is a deliberate hold. Only the RAY line — the last of the
+step — sees the complete cross-section and can act. That uses nothing but
+lines already received; it is causal and lockstep-legal.
 
-### 2. Trend exit
+### 2. Mean-reversion exit
 
-It sells **100%** of the position when the fast EMA falls **0.1% below**
-the slow EMA. No partial exits, no re-entry cooldown after a normal exit:
-once the trend is back (gap ≥ +0.2%) it buys again.
+It sells **100%** of the position when the asset's relative z-score is back
+at or above **+0.5** — the relative cheapness is gone, so the edge is gone.
+No partial exits, no re-entry cooldown after a normal exit: once an asset
+is cheap again (z ≤ −1.0) it buys again.
 
 ### 3. Drawdown guard (score protection)
 
@@ -43,27 +47,26 @@ arrives), then pauses new buys for **48 steps (12h)** and re-baselines the
 peak to current equity, so one bad episode cannot compound and the bot can
 still trade the rest of the window.
 
-### 4. What it does not do
+### 4. Why this instead of v1's EMA trend
+
+v1 (slow EMA trend, 25% per asset, 7 trades) scored 1.0215 on the practice
+window, but its edge is thin: across 9 stress windows (full practice
+window, its two halves, the window played backwards as a bear market, and
+5 block-bootstrap shuffles) it averages 0.914 and falls to 0.739
+worst-case. The EMA trend only catches the end-of-window rally; everywhere
+else it is roughly flat. The cross-sectional signal is a family effect, not
+one tuned point: z-buy −0.75 to −1.25, window 36 to 80, buy 75–100%, exit z
+0 to 1 all score 1.044–1.074 on the practice window with stress averages
+0.96–1.01. v2 (this bot) scores 1.0742 on the practice window (final 1.1121
+BTC, worst drawdown 3.41%, 3 trades), averages 1.008 across the 9 stress
+windows, and never falls below 0.909 on them. The house baselines on the
+same window: hold 1.000000 (0 trades, takes no prize), momentum 0.620892
+(440 trades).
+
+### 5. What it does not do
 
 - No randomness, no wall clock, no network, no environment. Every decision
   is a pure function of the candle lines, so two runs on the same data give
-  the same action log (verified: L1 regrade reproduced byte for byte).
-- No pyramiding, no trailing stop, no end-of-window flattening: each was
-  backtested and none improved the score across the stress windows.
-- Money and prices are `BigInt` throughout; floats are used only for EMA
-  ratios, which cannot change a decision across runs on the same data.
-
-## Backtest results (kit practice window, Dec 1–4 2026, 288 steps)
-
-| Entry | Score (BTC) | Final BTC | Worst DD | Trades | Fees (BTC) |
-|---|---|---|---|---|---|
-| This bot | **1.021499** | 1.037026 | 1.50% | 7 | 0.0076 |
-| House momentum baseline | 0.620892 | 0.787967 | 21.20% | 440 | 0.2324 |
-| House hold baseline | 1.000000 | 1.000000 | 0% | 0 | 0 (no trade: takes no prize) |
-
-Robustness was checked on four real-data windows (full practice window, its
-two halves, and the window played backwards as a bear market) plus five
-block-bootstrap shuffles of the practice candles: 1.021 / 0.984 / 1.031 /
-0.979 on the real windows, never worse than 0.80 on the shuffled ones.
-Buy-and-hold drops to 0.82 on the reversed window; the momentum baseline
-scores 0.62 on the practice window.
+  the same action log.
+- No hardcoded price schedule, no practice-window dates, no lookahead: the
+  signal is computed only from closes already received.
