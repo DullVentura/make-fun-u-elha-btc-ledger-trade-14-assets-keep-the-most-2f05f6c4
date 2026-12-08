@@ -1,72 +1,73 @@
-# STRATEGY.md — BTC Ledger bot v2
+# STRATEGY.md — BTC Ledger bot v3
 
 ## How the bot decides
 
 The bot trades ETH, SOL and RAY against BTC on 15-minute candles, starting
 from 1.0 BTC of paper money. It answers every candle line with `hold`, `buy`
-or `sell` (whole percent of total holdings, 20–100), and it tracks its own
-ledger exactly — BTC balance, positions, pending orders — so it always knows
-total holdings E and never asks for more BTC than it has.
+or `sell` (whole percent of total holdings, 20–100), and mirrors its own
+ledger exactly — BTC balance, positions, pending orders — so it always
+knows total holdings E and never asks for more BTC than it has.
 
-### 1. Cross-sectional mean-reversion (the entry)
+### 1. Cross-sectional mean-reversion signal (kept from v2)
 
-Per step, for every asset, the bot takes the log of its price relative to the
-mean log price of the other two assets, and z-scores that relative log price
-over the last **64 steps (16h)**. It buys **100% of total holdings** in the
-single relatively cheapest asset only when all of these hold:
+Per step, for every asset, the bot takes the log of its price relative to
+the mean log price of the other two assets and z-scores that relative log
+price over the last **64 steps (16h)**. The relatively cheapest asset
+(z ≤ **−1.0**, and the minimum of the three) is the only buy candidate, and
+only when nothing else is held. The position is sold 100% when the
+relative cheapness is gone (z ≥ **+0.5**).
 
-- at least 65 steps seen (warm-up, so the z-score means something),
-- that asset's relative z-score is at or below **−1.0** (relatively cheap —
-  it tends to outperform the other two against BTC over the next hours),
-- it is the cheapest of the three by z-score (best only),
-- no other asset is held (one concentrated position at a time),
-- the spend fits in the BTC balance less the spend of buys still waiting
-  to fill (the replay's own rejection rule).
+Lines of one step arrive ETH, SOL, RAY; the z-score needs all three closes
+of the step, so on the ETH and SOL lines the missing closes make the
+z-scores NaN and every comparison false — a deliberate hold. Only the RAY
+line sees the complete cross-section and can act. Causal, lockstep-legal,
+no lookahead, no hardcoded schedule.
 
-In practice the decision is made on the RAY line: the lines of one step
-arrive ETH, SOL, RAY, in that order, and the z-score needs all three closes
-of the current step. On the ETH and SOL lines the not-yet-seen assets'
-closes are missing, so their z-scores are NaN and every comparison is
-false, which is a deliberate hold. Only the RAY line — the last of the
-step — sees the complete cross-section and can act. That uses nothing but
-lines already received; it is causal and lockstep-legal.
+### 2. What v3 changes vs v2
 
-### 2. Mean-reversion exit
+- **Scale-in sizing.** v2 bought 100% of holdings at z ≤ −1.0. v3 buys
+  **50%**, and adds the other **50%** only if the asset gets relatively
+  cheaper still (**z ≤ −1.25**) while held. Averaging into deepening
+  relative cheapness beat committing everything at the first threshold on
+  the stress windows, and half the capital stays in BTC when the signal
+  does not deepen.
+- **Drawdown guard 2.5% (was 1.5%).** Score is final BTC × (1 − worst
+  drawdown). The 1.5% guard flattened into ordinary noise and then sat
+  out 48 steps (12h) of the recovery. At 2.5% it still caps a bad
+  episode without whipsawing; guard values 2.0–2.75% all beat 1.5% on
+  the stress windows, while 3%+ starts costing on the practice window.
+  After flattening, buys pause 48 steps and the equity peak re-baselines.
+- **Volatility gate.** A new entry is skipped when the asset's own
+  realized volatility (RMS of the last 24 log returns) exceeds **0.9%
+  per 15-minute candle** — in that regime the 0.3%-per-side fee and the
+  drawdown term dominate the mean-reversion edge. Gates from 0.7% to
+  1.2% behave alike; 0.9% is the middle of the plateau.
 
-It sells **100%** of the position when the asset's relative z-score is back
-at or above **+0.5** — the relative cheapness is gone, so the edge is gone.
-No partial exits, no re-entry cooldown after a normal exit: once an asset
-is cheap again (z ≤ −1.0) it buys again.
+### 3. Evidence
 
-### 3. Drawdown guard (score protection)
+Practice window (kit grade-local): v3 scores **1.0778 BTC** (final
+1.1157, worst drawdown 3.40%, 5 trades) vs v2's 1.0742 (final 1.1121,
+DD 3.41%, 3 trades) and v1's 1.0215. House baselines: hold 1.000000
+(0 trades, no prize), momentum 0.620892 (440 trades).
 
-Score is final BTC × (1 − worst drawdown), so a drawdown costs as much as
-the same-sized loss in final BTC. If total equity falls **1.5% below its
-peak**, the bot flattens every position (sell 100% per asset as its line
-arrives), then pauses new buys for **48 steps (12h)** and re-baselines the
-peak to current equity, so one bad episode cannot compound and the bot can
-still trade the rest of the window.
+Stress windows (full practice window, its two halves, the window played
+backwards, 5 block-bootstrap shuffles): v3 averages **1.034**, worst
+**1.000**; v2 averages 1.008, worst 0.909. Over 60 further
+block-bootstrap windows (block sizes 6/12/24 steps, 20 seeds each) v3
+averages **1.047** (median 1.031, 10th percentile 0.991) against v2's
+0.988 (median 0.962, p10 0.876), winning 46 of 60 paired windows. The
+improvements are family effects across plateaus, not single tuned points.
 
-### 4. Why this instead of v1's EMA trend
+Families tested and rejected for v3 (all causal, same harness replay):
+lagged cross-section trading all three assets, RSI and own-price-z mean
+reversion, lead-lag catch-up, wick fade, robust/EWMA/ensemble z-scores,
+conviction sizing, stop-loss/trailing/take-profit/partial-TP exits on
+the v2 base, max-hold and exit-cooldown variants — none beat v2 on
+practice score, stress average and stress worst-case together.
 
-v1 (slow EMA trend, 25% per asset, 7 trades) scored 1.0215 on the practice
-window, but its edge is thin: across 9 stress windows (full practice
-window, its two halves, the window played backwards as a bear market, and
-5 block-bootstrap shuffles) it averages 0.914 and falls to 0.739
-worst-case. The EMA trend only catches the end-of-window rally; everywhere
-else it is roughly flat. The cross-sectional signal is a family effect, not
-one tuned point: z-buy −0.75 to −1.25, window 36 to 80, buy 75–100%, exit z
-0 to 1 all score 1.044–1.074 on the practice window with stress averages
-0.96–1.01. v2 (this bot) scores 1.0742 on the practice window (final 1.1121
-BTC, worst drawdown 3.41%, 3 trades), averages 1.008 across the 9 stress
-windows, and never falls below 0.909 on them. The house baselines on the
-same window: hold 1.000000 (0 trades, takes no prize), momentum 0.620892
-(440 trades).
+### 4. What it does not do
 
-### 5. What it does not do
-
-- No randomness, no wall clock, no network, no environment. Every decision
-  is a pure function of the candle lines, so two runs on the same data give
-  the same action log.
-- No hardcoded price schedule, no practice-window dates, no lookahead: the
-  signal is computed only from closes already received.
+- No randomness, no wall clock, no network, no environment. Every
+  decision is a pure function of the candle lines.
+- No hardcoded price schedule, no practice-window dates, no lookahead:
+  the signal uses only closes already received.
